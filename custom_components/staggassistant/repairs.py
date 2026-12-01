@@ -7,16 +7,16 @@ import voluptuous as vol
 from homeassistant.components.repairs import ConfirmRepairFlow, RepairsFlow
 from homeassistant.core import HomeAssistant
 
-from .config_flow import (
-    _build_updated_entry_data,
-    _entry_conflicts,
-    _unique_id_for_update,
-)
 from .const import (
     CONF_IP_ADDRESS,
     CONF_NAME,
     CONF_WIFI_MAC,
     ISSUE_KETTLE_UNREACHABLE_PREFIX,
+)
+from .identity import (
+    _build_updated_entry_data,
+    _entry_conflicts,
+    _unique_id_for_update,
 )
 from .kettle_discovery import async_validate_kettle
 

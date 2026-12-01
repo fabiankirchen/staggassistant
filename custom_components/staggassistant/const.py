@@ -15,6 +15,7 @@ CONF_DEVICE_ID = "device_id"
 CONF_WIFI_MAC = "wifi_mac"
 CONF_BLE_ADDRESS = "ble_address"
 CONF_FIRMWARE_VERSION = "firmware_version"
+CONF_AUTO_HEAL = "auto_heal"
 
 # BLE GATT characteristics exposed by the Stagg EKG Pro operational service.
 BLE_STATUS_UUID = "2291c4b4-5d7f-4477-a88b-b266edb97142"
@@ -27,12 +28,20 @@ DEFAULT_SCAN_INTERVAL = 15
 MIN_SCAN_INTERVAL = 5
 MAX_SCAN_INTERVAL = 120
 DEFAULT_ENABLE_EXTENDED_ENTITIES = False
+DEFAULT_AUTO_HEAL = True
 
 ESP32_COMMAND_COOLDOWN = 0.15
 LEGACY_TEMP_REPROBE_INTERVAL = 6 * 3600
 STORE_SAVE_DELAY = 5.0
 REPAIR_FAILURE_THRESHOLD = 5
 ISSUE_KETTLE_UNREACHABLE_PREFIX = "kettle_unreachable_"
+
+# Automatic IP healing: wait for a couple of failures, then retry at most
+# once every few minutes so an offline kettle does not trigger constant scans.
+AUTO_HEAL_FAILURE_THRESHOLD = 2
+AUTO_HEAL_COOLDOWN = 300.0
+IDENTITY_LEARN_RETRY_INTERVAL = 300.0
+EVENT_KETTLE_IP_HEALED = f"{DOMAIN}_ip_healed"
 
 CORE_PLATFORMS = ["climate", "sensor", "binary_sensor", "button"]
 EXTENDED_PLATFORMS = ["switch", "number", "select"]
