@@ -1,7 +1,7 @@
 {
   "domain": "staggassistant",
   "name": "StaggAssistant",
-  "after_dependencies": ["bluetooth", "network"],
+  "after_dependencies": ["bluetooth", "network", "persistent_notification"],
   "bluetooth": [
     {"local_name": "EKG-*"},
     {"service_uuid": "2291c4b5-5d7f-4477-a88b-b266edb97142"}

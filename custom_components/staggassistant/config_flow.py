@@ -1,7 +1,6 @@
 """Config flow and options flow for Fellow Stagg EKG Pro integration."""
 from __future__ import annotations
 
-import ipaddress
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
@@ -9,6 +8,7 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 
 from .const import (
+    CONF_AUTO_HEAL,
     CONF_BLE_ADDRESS,
     CONF_DEVICE_ID,
     CONF_FIRMWARE_VERSION,
@@ -16,107 +16,30 @@ from .const import (
     CONF_NAME,
     CONF_SCAN_INTERVAL,
     CONF_WIFI_MAC,
+    DEFAULT_AUTO_HEAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
     clamp_scan_interval,
 )
+from .identity import (
+    _build_updated_entry_data,
+    _entry_conflicts,
+    _stable_id_from_ip,
+    _stable_id_from_mac,
+    _unique_id_for_update,
+)
 from .kettle_discovery import (
     KettleNetworkInfo,
     async_get_kettle_ble_device_map,
     async_resolve_kettle,
     async_validate_kettle,
-    normalize_mac,
 )
 
 if TYPE_CHECKING:
     from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
     from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
-    from homeassistant.core import HomeAssistant
-
-
-def _looks_like_ip(value: str) -> bool:
-    """Return True if a unique id looks like an IPv4 address."""
-    try:
-        return ipaddress.ip_address(value).version == 4
-    except (TypeError, ValueError):
-        return False
-
-
-def _stable_id_from_ip(ip: str) -> str:
-    """Return the legacy IP-derived stable identifier."""
-    return ip.replace(".", "_")
-
-
-def _stable_id_from_mac(mac: str | None, ip: str) -> str:
-    """Return a stable identifier based on the Wi-Fi MAC when available."""
-    if mac:
-        return mac.replace(":", "_").lower()
-    return _stable_id_from_ip(ip)
-
-
-def _entry_conflicts(
-    hass: HomeAssistant,
-    ip: str | None = None,
-    wifi_mac: str | None = None,
-    ble_address: str | None = None,
-    unique_id: str | None = None,
-    exclude_entry_id: str | None = None,
-) -> ConfigEntry[Any] | None:
-    """Return an existing entry that already represents this kettle."""
-    wifi_mac = normalize_mac(wifi_mac)
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        if entry.entry_id == exclude_entry_id:
-            continue
-        if unique_id and entry.unique_id == unique_id:
-            return entry
-        data = entry.data or {}
-        if ip and data.get(CONF_IP_ADDRESS) == ip:
-            return entry
-        if wifi_mac and normalize_mac(data.get(CONF_WIFI_MAC)) == wifi_mac:
-            return entry
-        if wifi_mac and data.get(CONF_DEVICE_ID) == wifi_mac.replace(":", "_").lower():
-            return entry
-        if ble_address and data.get(CONF_BLE_ADDRESS) == ble_address:
-            return entry
-    return None
-
-
-def _build_updated_entry_data(
-    entry: ConfigEntry[Any],
-    ip: str,
-    wifi_mac: str | None = None,
-    ble_address: str | None = None,
-    firmware: str | None = None,
-) -> dict[str, Any]:
-    """Build updated config entry data while preserving entity identity."""
-    data = dict(entry.data or {})
-    data[CONF_IP_ADDRESS] = ip
-    if wifi_mac:
-        data[CONF_WIFI_MAC] = wifi_mac
-    if ble_address:
-        data[CONF_BLE_ADDRESS] = ble_address
-    if firmware:
-        data[CONF_FIRMWARE_VERSION] = firmware
-    if CONF_DEVICE_ID not in data:
-        # Preserve the entity identity associated with the current entry.
-        old_ip = (entry.data or {}).get(CONF_IP_ADDRESS) or ip
-        data[CONF_DEVICE_ID] = _stable_id_from_ip(str(old_ip))
-    return data
-
-
-def _unique_id_for_update(
-    entry: ConfigEntry[Any], fallback: str, wifi_mac: str | None
-) -> str:
-    """Choose a stable config-entry unique id while keeping MACs when known."""
-    if wifi_mac:
-        return wifi_mac
-    current = entry.unique_id
-    # Keep an existing non-IP unique id (for example a MAC).
-    if current and not _looks_like_ip(str(current)):
-        return str(current)
-    return fallback
 
 
 class StaggAssistantConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore[call-arg]
@@ -487,20 +410,33 @@ class StaggAssistantOptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage the integration polling interval."""
+        """Manage polling interval and automatic IP healing."""
         if user_input is not None:
             scan_interval = clamp_scan_interval(
                 user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
             )
+            auto_heal = bool(
+                user_input.get(CONF_AUTO_HEAL, DEFAULT_AUTO_HEAL)
+            )
             return self.async_create_entry(
                 title="",
-                data={CONF_SCAN_INTERVAL: scan_interval},
+                data={
+                    **self.config_entry.options,
+                    CONF_SCAN_INTERVAL: scan_interval,
+                    CONF_AUTO_HEAL: auto_heal,
+                },
             )
 
         current_interval = clamp_scan_interval(
             self.config_entry.options.get(
                 CONF_SCAN_INTERVAL,
                 self.config_entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+            )
+        )
+        current_auto_heal = bool(
+            self.config_entry.options.get(
+                CONF_AUTO_HEAL,
+                self.config_entry.data.get(CONF_AUTO_HEAL, DEFAULT_AUTO_HEAL),
             )
         )
         return self.async_show_form(
@@ -514,6 +450,10 @@ class StaggAssistantOptionsFlow(config_entries.OptionsFlow):
                         vol.Coerce(int),
                         vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL),
                     ),
+                    vol.Optional(
+                        CONF_AUTO_HEAL,
+                        default=current_auto_heal,
+                    ): bool,
                 }
             ),
         )

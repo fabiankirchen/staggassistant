@@ -82,12 +82,14 @@
     "step": {
       "init": {
         "title": "StaggAssistant Options",
-        "description": "Adjust integration polling interval.",
+        "description": "Adjust polling and automatic reconnection settings.",
         "data": {
-          "scan_interval": "Update Interval (Seconds)"
+          "scan_interval": "Update Interval (Seconds)",
+          "auto_heal": "Automatically reconnect after IP changes"
         },
         "data_description": {
-          "scan_interval": "Polling interval in seconds (5–120)."
+          "scan_interval": "Polling interval in seconds (5–120).",
+          "auto_heal": "Uses Bluetooth and the local network to rediscover the kettle after repeated connection failures."
         }
       }
     }

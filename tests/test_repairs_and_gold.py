@@ -66,7 +66,12 @@ class TestRepairIssuesAndTranslatedErrors(unittest.IsolatedAsyncioTestCase):
         """Issue appears after 5 consecutive failures and clears automatically on recovery."""
         entry = self._entry()
         coord = StaggLinkCoordinator(
-            MagicMock(), "192.0.2.10", 15, storage_key="192_0_2_10", config_entry=entry
+            MagicMock(),
+            "192.0.2.10",
+            15,
+            storage_key="192_0_2_10",
+            config_entry=entry,
+            auto_heal=False,
         )
         coord._settings_loaded = True
         coord.client.async_fetch_poll_payload = AsyncMock(
@@ -117,7 +122,12 @@ class TestRepairIssuesAndTranslatedErrors(unittest.IsolatedAsyncioTestCase):
         """UpdateFailed raises translated exceptions for connection and response errors."""
         entry = self._entry()
         coord = StaggLinkCoordinator(
-            MagicMock(), "192.0.2.10", 15, storage_key="192_0_2_10", config_entry=entry
+            MagicMock(),
+            "192.0.2.10",
+            15,
+            storage_key="192_0_2_10",
+            config_entry=entry,
+            auto_heal=False,
         )
         coord._settings_loaded = True
 
@@ -148,7 +158,12 @@ class TestRepairIssuesAndTranslatedErrors(unittest.IsolatedAsyncioTestCase):
         """Unloading and removing a config entry deletes active repair issues."""
         entry = self._entry()
         coord = StaggLinkCoordinator(
-            MagicMock(), "192.0.2.10", 15, storage_key="192_0_2_10", config_entry=entry
+            MagicMock(),
+            "192.0.2.10",
+            15,
+            storage_key="192_0_2_10",
+            config_entry=entry,
+            auto_heal=False,
         )
         coord._settings_loaded = True
         coord.client.async_fetch_poll_payload = AsyncMock(

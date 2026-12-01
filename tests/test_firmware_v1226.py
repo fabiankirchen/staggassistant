@@ -777,7 +777,9 @@ ketl= ho 0 wd 0 nw 0 ipb 0 bf 0 tr 0
         # Test options submission
         submit_res = await flow.async_step_init({"scan_interval": 30})
         self.assertEqual(submit_res["type"], "create_entry")
-        self.assertEqual(submit_res["data"], {"scan_interval": 30})
+        self.assertEqual(
+            submit_res["data"], {"scan_interval": 30, "auto_heal": True}
+        )
 
     # 18. Settings cache persistent storage (survives HA restarts)
     async def test_settings_cache_storage_persistence(self):

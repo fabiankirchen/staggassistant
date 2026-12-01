@@ -12,6 +12,7 @@ from custom_components.staggassistant.config_flow import (
     StaggAssistantOptionsFlow,
 )
 from custom_components.staggassistant.const import (
+    CONF_AUTO_HEAL,
     CONF_BLE_ADDRESS,
     CONF_DEVICE_ID,
     CONF_IP_ADDRESS,
@@ -21,9 +22,12 @@ from custom_components.staggassistant.const import (
     get_stable_id,
 )
 from custom_components.staggassistant.kettle_discovery import (
+    KettleBleDevice,
     KettleNetworkInfo,
     _mac_candidates,
     _match_arp_table,
+    async_resolve_ip_via_arp_macs,
+    find_single_kettle_ble,
     is_valid_host,
     name_suffix,
     normalize_mac,
@@ -304,7 +308,7 @@ class TestOptionsFlowIpUpdate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error_res["description_placeholders"]["device_count"], "1")
 
     async def test_options_flow_only_updates_scan_interval(self) -> None:
-        """OptionsFlow only manages scan_interval and does not mutate entry.data."""
+        """OptionsFlow manages scan_interval and auto_heal without mutating entry.data."""
         entry = self._entry()
         flow = StaggAssistantOptionsFlow()
         flow.config_entry = entry
@@ -321,9 +325,76 @@ class TestOptionsFlowIpUpdate(unittest.IsolatedAsyncioTestCase):
             result = await flow.async_step_init({CONF_SCAN_INTERVAL: 45})
 
         self.assertEqual(result["type"], "create_entry")
-        self.assertEqual(result["data"], {CONF_SCAN_INTERVAL: 45})
+        self.assertEqual(
+            result["data"], {CONF_SCAN_INTERVAL: 45, CONF_AUTO_HEAL: True}
+        )
         validate.assert_not_called()
         flow.hass.config_entries.async_update_entry.assert_not_called()
+
+
+class TestArpMacHelpers(unittest.IsolatedAsyncioTestCase):
+    """Test MAC-based ARP matching and unambiguous BLE selection."""
+
+    async def test_arp_macs_match_without_probe(self) -> None:
+        """A known MAC is matched directly against the ARP table."""
+        hass = MagicMock()
+        with patch(
+            "custom_components.staggassistant.kettle_discovery.async_read_arp_table",
+            AsyncMock(
+                return_value={
+                    "192.0.2.42": "02:00:00:aa:bb:cc",
+                }
+            ),
+        ), patch(
+            "custom_components.staggassistant.kettle_discovery.async_populate_arp",
+            AsyncMock(),
+        ) as populate:
+            ips = await async_resolve_ip_via_arp_macs(
+                hass, {"02:00:00:aa:bb:cc"}
+            )
+
+        self.assertEqual(ips, ["192.0.2.42"])
+        populate.assert_not_awaited()
+
+    async def test_arp_macs_probe_when_missing(self) -> None:
+        """A missing ARP entry triggers one bounded subnet probe."""
+        hass = MagicMock()
+        with patch(
+            "custom_components.staggassistant.kettle_discovery.async_read_arp_table",
+            AsyncMock(
+                side_effect=[
+                    {},
+                    {"192.0.2.42": "02:00:00:aa:bb:cc"},
+                ]
+            ),
+        ), patch(
+            "custom_components.staggassistant.kettle_discovery.async_populate_arp",
+            AsyncMock(),
+        ) as populate:
+            ips = await async_resolve_ip_via_arp_macs(
+                hass, {"02:00:00:aa:bb:cc"}
+            )
+
+        self.assertEqual(ips, ["192.0.2.42"])
+        populate.assert_awaited_once_with(hass)
+
+    async def test_single_kettle_selection(self) -> None:
+        """Exactly one visible kettle is selected; two are ambiguous."""
+        hass = MagicMock()
+        first = KettleBleDevice("02:00:00:00:00:0E", "EKG-aa-bb-cc")
+        second = KettleBleDevice("02:00:00:00:00:0F", "EKG-aa-bb-cd")
+
+        with patch(
+            "custom_components.staggassistant.kettle_discovery.async_get_kettle_ble_devices",
+            return_value=[first],
+        ):
+            self.assertIs(find_single_kettle_ble(hass), first)
+
+        with patch(
+            "custom_components.staggassistant.kettle_discovery.async_get_kettle_ble_devices",
+            return_value=[first, second],
+        ):
+            self.assertIsNone(find_single_kettle_ble(hass))
 
 
 if __name__ == "__main__":

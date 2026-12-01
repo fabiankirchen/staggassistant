@@ -480,6 +480,44 @@ async def async_resolve_ip_via_arp(
     return _match_arp_table(arp_table, candidates)
 
 
+async def async_lookup_arp_mac(hass: HomeAssistant, ip: str) -> str | None:
+    """Return the MAC address currently associated with an IP in ARP."""
+    if not ip:
+        return None
+    table = await async_read_arp_table(hass)
+    return normalize_mac(table.get(ip))
+
+
+async def async_resolve_ip_via_arp_macs(
+    hass: HomeAssistant, macs: set[str] | list[str] | tuple[str, ...]
+) -> list[str]:
+    """Find IP addresses matching one or more known MAC addresses."""
+    candidates = {mac for mac in (normalize_mac(value) for value in macs) if mac}
+    if not candidates:
+        return []
+
+    arp_table = await async_read_arp_table(hass)
+    matches = _match_arp_table(arp_table, candidates)
+    if matches:
+        return matches
+
+    # The kettle may simply not have been contacted recently.  Probe the local
+    # subnet once and try again.
+    await async_populate_arp(hass)
+    arp_table = await async_read_arp_table(hass)
+    return _match_arp_table(arp_table, candidates)
+
+
+def find_single_kettle_ble(hass: HomeAssistant) -> KettleBleDevice | None:
+    """Return the only visible kettle, or None when discovery is ambiguous."""
+    devices = async_get_kettle_ble_devices(hass)
+    # Only ever fall back when there is exactly one kettle in range.  Picking
+    # one of several would risk cross-wiring a multi-kettle household.
+    if len(devices) != 1:
+        return None
+    return devices[0]
+
+
 async def async_validate_kettle(hass: HomeAssistant, host: str) -> str | None:
     """Validate a host and confirm it answers like a Stagg EKG Pro.
 

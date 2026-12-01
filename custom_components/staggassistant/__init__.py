@@ -11,9 +11,11 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 
 from .const import (
+    CONF_AUTO_HEAL,
     CONF_DEVICE_ID,
     CONF_IP_ADDRESS,
     CONF_SCAN_INTERVAL,
+    DEFAULT_AUTO_HEAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     ISSUE_KETTLE_UNREACHABLE_PREFIX,
@@ -33,6 +35,16 @@ __all__ = [
     "async_unload_entry",
     "async_update_listener",
 ]
+
+
+def _auto_heal_enabled(entry: ConfigEntry[Any]) -> bool:
+    """Return whether automatic IP healing is enabled for an entry."""
+    return bool(
+        entry.options.get(
+            CONF_AUTO_HEAL,
+            entry.data.get(CONF_AUTO_HEAL, DEFAULT_AUTO_HEAL),
+        )
+    )
 
 
 def _ensure_stable_id(hass: HomeAssistant, entry: ConfigEntry[Any]) -> str:
@@ -65,6 +77,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: StaggConfigEntry) -> boo
         interval,
         storage_key=stable_id,
         config_entry=entry,
+        auto_heal=_auto_heal_enabled(entry),
     )
     await coordinator.async_load_saved_settings()
     await coordinator.async_config_entry_first_refresh()
@@ -80,6 +93,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: StaggConfigEntry) -> boo
 async def async_update_listener(hass: HomeAssistant, entry: StaggConfigEntry) -> None:
     """Handle config entry updates."""
     coordinator = entry.runtime_data
+    coordinator.auto_heal = _auto_heal_enabled(entry)
 
     new_ip = entry.data.get(CONF_IP_ADDRESS)
     if new_ip and new_ip != coordinator.ip:
@@ -99,6 +113,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: StaggConfigEntry) -> bo
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        entry.runtime_data.async_stop_auto_heal()
         entry.runtime_data.async_clear_repair_issue()
         await entry.runtime_data.async_flush_store()
     return unload_ok

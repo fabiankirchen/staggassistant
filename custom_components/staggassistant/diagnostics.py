@@ -44,6 +44,11 @@ async def async_get_config_entry_diagnostics(
             "firmware_mode": coordinator.client.firmware_mode.value,
             "prtsettings_supported": coordinator.client.prtsettings_supported,
             "last_update_success": getattr(coordinator, "last_update_success", None),
+            "auto_heal": {
+                "enabled": bool(getattr(coordinator, "auto_heal", False)),
+                "attempts": getattr(coordinator, "auto_heal_attempts", 0),
+                "last_result": getattr(coordinator, "last_auto_heal_result", None),
+            },
         },
         "coordinator_data": coordinator.data,
     }

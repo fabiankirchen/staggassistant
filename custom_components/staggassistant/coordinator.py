@@ -1,8 +1,10 @@
 """DataUpdateCoordinator for Fellow Stagg EKG Pro integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -27,12 +29,23 @@ from .api import (
     validate_command,
 )
 from .const import (
+    AUTO_HEAL_COOLDOWN,
+    AUTO_HEAL_FAILURE_THRESHOLD,
     CONF_NAME,
+    CONF_WIFI_MAC,
+    DEFAULT_AUTO_HEAL,
     DOMAIN,
+    EVENT_KETTLE_IP_HEALED,
+    IDENTITY_LEARN_RETRY_INTERVAL,
     ISSUE_KETTLE_UNREACHABLE_PREFIX,
     REPAIR_FAILURE_THRESHOLD,
     STORE_SAVE_DELAY,
     clamp_scan_interval,
+)
+from .identity import (
+    _build_updated_entry_data,
+    _entry_conflicts,
+    _unique_id_for_update,
 )
 
 if TYPE_CHECKING:
@@ -107,6 +120,7 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
         update_interval_seconds: int,
         storage_key: str | None = None,
         config_entry: ConfigEntry[Any] | None = None,
+        auto_heal: bool = DEFAULT_AUTO_HEAL,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -119,6 +133,7 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
         )
         self.config_entry = config_entry
         self.ip = ip
+        self.auto_heal = bool(auto_heal)
         self.session = async_get_clientsession(hass)
         self.client = StaggKettleClient(self.session, ip)
         self._lock = self.client._lock
@@ -140,6 +155,26 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
         self._store_dirty = False
         self._consecutive_failures = 0
         self._repair_issue_created = False
+
+        # Automatic IP healing state.
+        self._auto_heal_lock = asyncio.Lock()
+        self._auto_heal_task: asyncio.Task[Any] | None = None
+        self._auto_heal_stopped = False
+        self._auto_heal_attempts = 0
+        self._last_auto_heal = 0.0
+        self._last_auto_heal_result: str | None = None
+        self._identity_learn_task: asyncio.Task[Any] | None = None
+        self._last_identity_learn = 0.0
+
+    @property
+    def auto_heal_attempts(self) -> int:
+        """Return how many automatic recovery attempts have been made."""
+        return self._auto_heal_attempts
+
+    @property
+    def last_auto_heal_result(self) -> str | None:
+        """Return the outcome of the most recent automatic recovery attempt."""
+        return self._last_auto_heal_result
 
     def _repair_issue_id(self) -> str | None:
         """Return the repair issue ID for the associated config entry."""
@@ -192,6 +227,200 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
         if issue_id:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         self._repair_issue_created = False
+
+    def _schedule_auto_heal(self) -> None:
+        """Schedule a background rediscovery after repeated failures."""
+        if not self.auto_heal or self._auto_heal_stopped:
+            return
+        if self._consecutive_failures < AUTO_HEAL_FAILURE_THRESHOLD:
+            return
+        if self._auto_heal_lock.locked() or self.config_entry is None:
+            return
+
+        now = time.monotonic()
+        if self._last_auto_heal and now - self._last_auto_heal < AUTO_HEAL_COOLDOWN:
+            return
+
+        self._last_auto_heal = now
+        self._auto_heal_attempts += 1
+        entry_id = getattr(self.config_entry, "entry_id", "entry")
+        self._auto_heal_task = self.hass.async_create_task(
+            self._async_auto_heal(),
+            name=f"{DOMAIN}_auto_heal_{entry_id}",
+        )
+
+    async def _async_auto_heal(self) -> None:
+        """Rediscover the kettle and update the config entry if the IP changed."""
+        entry = self.config_entry
+        if entry is None or not self.auto_heal or self._auto_heal_stopped:
+            return
+
+        # Imported lazily so coordinator startup does not pull in discovery.
+        from .auto_heal import async_resolve_entry_ip
+
+        async with self._auto_heal_lock:
+            old_ip = self.ip
+            try:
+                resolved = await async_resolve_entry_ip(self.hass, entry, old_ip)
+            except asyncio.CancelledError:
+                self._last_auto_heal_result = "cancelled"
+                raise
+            except Exception as err:
+                self._last_auto_heal_result = "error"
+                _LOGGER.warning(
+                    "Automatic rediscovery failed for %s: %s", old_ip, err
+                )
+                return
+
+            if not self.auto_heal or self._auto_heal_stopped:
+                self._last_auto_heal_result = "cancelled"
+                return
+
+            if resolved is None:
+                self._last_auto_heal_result = "not_found"
+                _LOGGER.debug(
+                    "Automatic rediscovery could not find a reachable address for %s",
+                    old_ip,
+                )
+                return
+
+            if resolved.ip == old_ip:
+                self._last_auto_heal_result = "unchanged"
+                _LOGGER.debug(
+                    "Automatic rediscovery found the same address %s for %s",
+                    resolved.ip,
+                    entry.title,
+                )
+                return
+
+            if _entry_conflicts(
+                self.hass,
+                ip=resolved.ip,
+                wifi_mac=resolved.wifi_mac,
+                ble_address=resolved.ble_address,
+                exclude_entry_id=entry.entry_id,
+            ):
+                self._last_auto_heal_result = "conflict"
+                _LOGGER.warning(
+                    "Automatic rediscovery found %s, but it belongs to another "
+                    "configured kettle",
+                    resolved.ip,
+                )
+                return
+
+            updated_data = _build_updated_entry_data(
+                entry,
+                resolved.ip,
+                wifi_mac=resolved.wifi_mac,
+                ble_address=resolved.ble_address,
+                firmware=resolved.firmware,
+            )
+            unique_id = _unique_id_for_update(
+                entry, resolved.ip, resolved.wifi_mac
+            )
+            self.hass.config_entries.async_update_entry(
+                entry,
+                data=updated_data,
+                unique_id=unique_id,
+            )
+            self._last_auto_heal_result = "healed"
+            self.async_clear_repair_issue()
+            _LOGGER.warning(
+                "Automatically updated %s from %s to %s",
+                entry.title,
+                old_ip,
+                resolved.ip,
+            )
+            self._notify_ip_healed(entry, old_ip, resolved.ip)
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    def _notify_ip_healed(
+        self, entry: ConfigEntry[Any], old_ip: str, new_ip: str
+    ) -> None:
+        """Fire an event and create a user-visible notification for a heal."""
+        entry_id = str(getattr(entry, "entry_id", ""))
+        self.hass.bus.async_fire(
+            EVENT_KETTLE_IP_HEALED,
+            {
+                "entry_id": entry_id,
+                "name": str(getattr(entry, "title", "Stagg Kettle")),
+                "old_ip": old_ip,
+                "new_ip": new_ip,
+            },
+        )
+        try:
+            from homeassistant.components import persistent_notification
+
+            persistent_notification.async_create(
+                self.hass,
+                (
+                    f"StaggAssistant lost contact with {getattr(entry, 'title', 'the kettle')} "
+                    f"at {old_ip} and found it at {new_ip}. The integration has "
+                    "been reloaded automatically."
+                ),
+                title="Stagg kettle IP updated",
+                notification_id=f"{DOMAIN}_{entry_id}_ip_healed",
+            )
+        except Exception as err:  # pragma: no cover - notification is optional
+            _LOGGER.debug("Could not create auto-heal notification: %s", err)
+
+    def async_stop_auto_heal(self) -> None:
+        """Stop scheduling automatic recovery when the entry unloads."""
+        self._auto_heal_stopped = True
+        for task in (self._auto_heal_task, self._identity_learn_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._auto_heal_task = None
+        self._identity_learn_task = None
+
+    def _maybe_learn_identity(self) -> None:
+        """Learn the Wi-Fi MAC from ARP while the kettle is reachable."""
+        if not self.auto_heal:
+            return
+        entry = self.config_entry
+        if entry is None:
+            return
+        data = getattr(entry, "data", {}) or {}
+        if data.get(CONF_WIFI_MAC):
+            return
+        if self._identity_learn_task is not None and not self._identity_learn_task.done():
+            return
+
+        now = time.monotonic()
+        if (
+            self._last_identity_learn
+            and now - self._last_identity_learn < IDENTITY_LEARN_RETRY_INTERVAL
+        ):
+            return
+        self._last_identity_learn = now
+        entry_id = getattr(entry, "entry_id", "entry")
+        self._identity_learn_task = self.hass.async_create_task(
+            self._async_learn_identity(),
+            name=f"{DOMAIN}_learn_identity_{entry_id}",
+        )
+
+    async def _async_learn_identity(self) -> None:
+        """Persist the kettle's Wi-Fi MAC so later recovery can find it."""
+        entry = self.config_entry
+        if entry is None:
+            return
+
+        from .kettle_discovery import async_lookup_arp_mac
+
+        try:
+            mac = await async_lookup_arp_mac(self.hass, self.ip)
+        except Exception as err:
+            _LOGGER.debug("Could not learn identity for %s: %s", self.ip, err)
+            return
+        if not mac:
+            return
+
+        data = dict(getattr(entry, "data", {}) or {})
+        if data.get(CONF_WIFI_MAC):
+            return
+        data[CONF_WIFI_MAC] = mac
+        self.hass.config_entries.async_update_entry(entry, data=data)
+        _LOGGER.debug("Learned Wi-Fi MAC %s for %s", mac, entry.title)
 
     @property
     def _prtsettings_supported(self) -> bool | None:
@@ -486,6 +715,7 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
             payload = await self.client.async_fetch_poll_payload()
         except StaggTimeoutError as err:
             self._record_connection_failure()
+            self._schedule_auto_heal()
             raise UpdateFailed(
                 str(err),
                 translation_domain=DOMAIN,
@@ -494,6 +724,7 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
             ) from err
         except StaggConnectionError as err:
             self._record_connection_failure()
+            self._schedule_auto_heal()
             raise UpdateFailed(
                 str(err),
                 translation_domain=DOMAIN,
@@ -630,6 +861,7 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
         pre_boil_enabled = 1 if pre_boil_val in (1, "1", True) else 0
 
         self.async_clear_repair_issue()
+        self._maybe_learn_identity()
 
         return {
             "temp": current_temp,

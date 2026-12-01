@@ -82,12 +82,14 @@
     "step": {
       "init": {
         "title": "StaggAssistant Optionen",
-        "description": "Abfrageintervall der Integration anpassen.",
+        "description": "Abfrage- und automatische Wiederverbindungseinstellungen anpassen.",
         "data": {
-          "scan_interval": "Update-Intervall (Sekunden)"
+          "scan_interval": "Update-Intervall (Sekunden)",
+          "auto_heal": "Nach IP-Änderungen automatisch neu verbinden"
         },
         "data_description": {
-          "scan_interval": "Abfrageintervall in Sekunden (5–120)."
+          "scan_interval": "Abfrageintervall in Sekunden (5–120).",
+          "auto_heal": "Verwendet Bluetooth und das lokale Netzwerk, um den Kessel nach wiederholten Verbindungsfehlern wiederzufinden."
         }
       }
     }

@@ -14,6 +14,7 @@ StaggAssistant communicates 100% locally with the kettle over your LAN (`local_p
 ## ✨ Features
 
 * **Automatic Bluetooth Discovery & Manual BLE/IP Setup:** Automatically discovers `EKG-*` kettles via Home Assistant's Bluetooth integration, reads their current IPv4 address, Wi-Fi MAC, and firmware version from BLE GATT characteristics, and automatically refreshes changed DHCP IPs (`discovery-update-info`).
+* **Automatic IP Healing:** If the kettle becomes unreachable after a DHCP/lease change, StaggAssistant retries discovery in the background using Bluetooth and the local ARP table, updates the config entry to the new address, sends a Home Assistant notification, and reloads automatically. Enabled by default and configurable in **Options**.
 * **Dual Firmware Architecture (v1.2.26+ & Legacy):** Automatically uses the modern `GET /temp` JSON endpoint on firmware 1.2.26+, caches legacy `/cli` detection to avoid unnecessary 404 requests, periodically re-probes for in-place firmware updates, and robustly sanitizes lifted kettle readings (`NaN`, `-nan`, `null`).
 * **Reconfigure, Options & Automatic Repair Flows:** Update the IP address or rediscover via Bluetooth anytime via **Reconfigure** without losing entities or history, adjust polling intervals (5–120s) via **Options**, and resolve prolonged connection drops directly from **Settings > System > Repairs**.
 * **Hardware & Fire Safety Interlocks:**
@@ -117,8 +118,9 @@ If Home Assistant detects your kettle via Bluetooth (`EKG-*`), it appears automa
 | `scan_interval` | No | `15` | Polling interval in seconds (`5–120`). |
 
 ### Post-Setup Configuration (`Options`, `Reconfigure` & `Repairs`)
-* **Options (`Configure`):** Adjust `scan_interval` (`5–120` seconds) without reloading or interrupting entities.
+* **Options (`Configure`):** Adjust `scan_interval` (`5–120` seconds) and toggle **Automatically reconnect after IP changes** without reloading or interrupting entities.
 * **Reconfigure (`⋮` → `Reconfigure`):** Update the kettle's IP address manually or rediscover it over Bluetooth while preserving all entity IDs, device identifiers, and history.
+* **Automatic IP Healing:** After two consecutive connection failures, StaggAssistant retries discovery in the background (at most once every five minutes). It prefers the stored BLE device, then matches a stored/learned Wi-Fi MAC against the ARP table, and finally falls back to the only visible `EKG-*` kettle when exactly one Stagg entry exists. A candidate address is only accepted after it answers like a Stagg kettle over HTTP. On success the config entry is updated, a notification is created, and the integration reloads. If the IP has not changed, no action is taken. This cannot help while the kettle is powered off or disconnected from Wi-Fi.
 * **Automatic Repair Issues:** If the kettle cannot be reached for 5 consecutive polling cycles, StaggAssistant creates an actionable repair issue under **Settings > System > Repairs** allowing you to enter the new IP directly. The issue clears automatically once the kettle becomes reachable again.
 
 ---
@@ -204,7 +206,7 @@ actions:
 
 ## 🔍 Troubleshooting & Debug Logging
 
-1. **Kettle unreachable after router/DHCP change:** Use **Settings > Devices & Services > StaggAssistant > `⋮` > Reconfigure** (or accept the automatic **Repairs** prompt) to enter the new IP or rediscover via Bluetooth.
+1. **Kettle unreachable after router/DHCP change:** StaggAssistant automatically retries Bluetooth/ARP discovery after two failed polls and updates the new IP when it can verify the kettle. If automatic recovery is disabled or cannot find the kettle, use **Settings > Devices & Services > StaggAssistant > `⋮` > Reconfigure** (or accept the automatic **Repairs** prompt) to enter the new IP or rediscover via Bluetooth.
 2. **Kettle shows "Unavailable" when unplugged or Wi-Fi drops:** Expected behavior. Home Assistant logs once when connectivity drops and once when it recovers.
 3. **Enable Debug Logging:** Add the following to `configuration.yaml` and restart Home Assistant:
    ```yaml
