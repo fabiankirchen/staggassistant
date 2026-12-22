@@ -44,6 +44,12 @@ async def async_get_config_entry_diagnostics(
             "firmware_mode": coordinator.client.firmware_mode.value,
             "prtsettings_supported": coordinator.client.prtsettings_supported,
             "last_update_success": getattr(coordinator, "last_update_success", None),
+            "consecutive_failures": coordinator._consecutive_failures,
+            "update_interval_seconds": (
+                int(coordinator.update_interval.total_seconds())
+                if coordinator.update_interval
+                else None
+            ),
         },
         "coordinator_data": coordinator.data,
     }

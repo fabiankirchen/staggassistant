@@ -19,9 +19,26 @@ try:
 except ImportError:  # pragma: no cover - optional in standalone mock test env
     _YARL_URL = None
 
-from .const import ESP32_COMMAND_COOLDOWN, LEGACY_TEMP_REPROBE_INTERVAL
+from .const import (
+    ESP32_COMMAND_COOLDOWN,
+    ESP32_COMMAND_TIMEOUT,
+    ESP32_POLL_TIMEOUT,
+    ESP32_POLL_TOTAL_TIMEOUT,
+    ESP32_REQUEST_HEADERS,
+    ESP32_RETRY_DELAY,
+    LEGACY_TEMP_REPROBE_INTERVAL,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+_RETRYABLE_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = tuple(
+    err
+    for err in (
+        getattr(aiohttp, "ServerDisconnectedError", None),
+        getattr(aiohttp, "ClientOSError", None),
+    )
+    if isinstance(err, type) and issubclass(err, BaseException)
+)
 
 HOSTNAME_RE = re.compile(
     r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*"
@@ -321,6 +338,7 @@ class StaggKettleClient:
         session: aiohttp.ClientSession,
         host: str,
         cooldown: float = ESP32_COMMAND_COOLDOWN,
+        retry_delay: float | None = None,
     ) -> None:
         """Initialize the kettle HTTP client."""
         if not is_valid_host(host):
@@ -328,6 +346,11 @@ class StaggKettleClient:
         self.session = session
         self.host = host
         self._cooldown = cooldown
+        self._retry_delay = (
+            retry_delay
+            if retry_delay is not None
+            else (ESP32_RETRY_DELAY if cooldown > 0 else 0.0)
+        )
         self._lock = asyncio.Lock()
         self._last_request_monotonic: float = 0.0
         self.firmware_mode: FirmwareMode = FirmwareMode.UNKNOWN
@@ -342,6 +365,67 @@ class StaggKettleClient:
             if remaining > 0:
                 await asyncio.sleep(remaining)
 
+    async def _async_get_read_response(
+        self,
+        url: str,
+        timeout: float,
+        *,
+        raise_for_status: bool = False,
+        context: str = "request",
+    ) -> tuple[int, str]:
+        """Perform a read-only GET with Connection: close and one transient retry.
+
+        Caller must hold self._lock.
+        """
+        for attempt in range(2):
+            if attempt == 0:
+                await self._respect_cooldown()
+            elif self._retry_delay > 0:
+                await asyncio.sleep(self._retry_delay)
+
+            try:
+                try:
+                    async with asyncio.timeout(timeout):
+                        async with self.session.get(
+                            url,
+                            allow_redirects=False,
+                            headers=ESP32_REQUEST_HEADERS,
+                        ) as response:
+                            if raise_for_status:
+                                response.raise_for_status()
+                            status = int(getattr(response, "status", 200))
+                            text = await read_response_text(response, 65536)
+                            return status, text
+                finally:
+                    self._last_request_monotonic = time.monotonic()
+            except TimeoutError as err:
+                raise StaggTimeoutError(
+                    f"Timeout {context} from {self.host}",
+                    translation_key="timeout",
+                ) from err
+            except aiohttp.ClientError as err:
+                if (
+                    attempt == 0
+                    and _RETRYABLE_TRANSPORT_ERRORS
+                    and isinstance(err, _RETRYABLE_TRANSPORT_ERRORS)
+                ):
+                    _LOGGER.debug(
+                        "Transient disconnect %s from %s (%s); retrying once",
+                        context,
+                        self.host,
+                        err,
+                    )
+                    continue
+                raise StaggConnectionError(
+                    str(err),
+                    translation_key="connection_error",
+                ) from err
+
+        raise StaggConnectionError(  # pragma: no cover - loop always returns or raises
+            f"Failed {context} from {self.host}",
+            translation_key="connection_error",
+        )
+
     async def async_send_command(self, cmd: str) -> str:
         """Validate and send a CLI command to the kettle."""
         clean_cmd = validate_command(cmd)
@@ -351,8 +435,12 @@ class StaggKettleClient:
             async with self._lock:
                 await self._respect_cooldown()
                 try:
-                    async with asyncio.timeout(10):
-                        async with self.session.get(url, allow_redirects=False) as response:
+                    async with asyncio.timeout(ESP32_COMMAND_TIMEOUT):
+                        async with self.session.get(
+                            url,
+                            allow_redirects=False,
+                            headers=ESP32_REQUEST_HEADERS,
+                        ) as response:
                             response.raise_for_status()
                             return await read_response_text(response, 65536)
                 finally:
@@ -376,25 +464,14 @@ class StaggKettleClient:
         Returns None when the endpoint is unsupported or returns non-JSON data.
         """
         url = build_temp_url(self.host)
-        try:
-            try:
-                async with asyncio.timeout(6):
-                    async with self.session.get(url, allow_redirects=False) as response:
-                        if response.status != 200:
-                            return None
-                        raw_text = await read_response_text(response, 65536)
-            finally:
-                self._last_request_monotonic = time.monotonic()
-        except TimeoutError as err:
-            raise StaggTimeoutError(
-                f"Timeout fetching /temp from {self.host}",
-                translation_key="timeout",
-            ) from err
-        except aiohttp.ClientError as err:
-            raise StaggConnectionError(
-                str(err),
-                translation_key="connection_error",
-            ) from err
+        status, raw_text = await self._async_get_read_response(
+            url,
+            ESP32_POLL_TIMEOUT,
+            raise_for_status=False,
+            context="fetching /temp",
+        )
+        if status != 200:
+            return None
 
         try:
             sanitized = sanitize_temp_json(raw_text)
@@ -410,7 +487,7 @@ class StaggKettleClient:
         """Fetch raw state and optional settings for a single coordinator refresh."""
         async with self._lock:
             try:
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(ESP32_POLL_TOTAL_TIMEOUT):
                     temp_data: dict[str, Any] | None = None
                     state_text: str | None = None
 
@@ -421,7 +498,6 @@ class StaggKettleClient:
                     )
 
                     if should_probe_temp:
-                        await self._respect_cooldown()
                         temp_data = await self.async_fetch_temp_json()
                         if temp_data is not None:
                             self.firmware_mode = FirmwareMode.MODERN_TEMP
@@ -433,27 +509,12 @@ class StaggKettleClient:
 
                     if temp_data is None:
                         state_url = build_cli_url(self.host, "state")
-                        await self._respect_cooldown()
-                        try:
-                            try:
-                                async with asyncio.timeout(6):
-                                    async with self.session.get(
-                                        state_url, allow_redirects=False
-                                    ) as response:
-                                        response.raise_for_status()
-                                        state_text = await read_response_text(response, 65536)
-                            finally:
-                                self._last_request_monotonic = time.monotonic()
-                        except TimeoutError as err:
-                            raise StaggTimeoutError(
-                                f"Timeout fetching state from {self.host}",
-                                translation_key="timeout",
-                            ) from err
-                        except aiohttp.ClientError as err:
-                            raise StaggConnectionError(
-                                str(err),
-                                translation_key="connection_error",
-                            ) from err
+                        _, state_text = await self._async_get_read_response(
+                            state_url,
+                            ESP32_POLL_TIMEOUT,
+                            raise_for_status=True,
+                            context="fetching state",
+                        )
 
                         if not _has_cli_state_fields(state_text):
                             if '<form action="cli"' in state_text:
@@ -474,9 +535,11 @@ class StaggKettleClient:
                         settings_status: Any = None
                         try:
                             try:
-                                async with asyncio.timeout(6):
+                                async with asyncio.timeout(ESP32_POLL_TIMEOUT):
                                     async with self.session.get(
-                                        settings_url, allow_redirects=False
+                                        settings_url,
+                                        allow_redirects=False,
+                                        headers=ESP32_REQUEST_HEADERS,
                                     ) as resp_settings:
                                         settings_status = getattr(resp_settings, "status", None)
                                         resp_settings.raise_for_status()

@@ -1,6 +1,6 @@
 [project]
 name = "staggassistant"
-version = "0.4.0-beta.2"
+version = "0.4.0-beta.3"
 description = "Home Assistant custom integration for the Fellow Stagg EKG Pro kettle"
 readme = "README.md"
 requires-python = ">=3.11"

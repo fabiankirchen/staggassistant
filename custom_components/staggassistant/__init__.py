@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -92,7 +91,7 @@ async def async_update_listener(hass: HomeAssistant, entry: StaggConfigEntry) ->
             entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
         )
     )
-    coordinator.update_interval = timedelta(seconds=new_interval)
+    coordinator.set_base_scan_interval(new_interval)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: StaggConfigEntry) -> bool:

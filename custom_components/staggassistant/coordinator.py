@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -26,13 +27,36 @@ from .api import (
     parse_float,
     validate_command,
 )
+from .config_flow import (
+    _build_updated_entry_data,
+    _entry_conflicts,
+    _unique_id_for_update,
+)
 from .const import (
+    ACTIVE_HEATING_MODES,
+    AUTO_REDISCOVERY_COOLDOWN,
+    AUTO_REDISCOVERY_FAILURE_THRESHOLD,
+    BACKOFF_STEP1_FAILURES,
+    BACKOFF_STEP1_SECONDS,
+    BACKOFF_STEP2_FAILURES,
+    CONF_BLE_ADDRESS,
     CONF_NAME,
+    CONF_WIFI_MAC,
     DOMAIN,
+    HEATING_BACKOFF_GRACE_SECONDS,
     ISSUE_KETTLE_UNREACHABLE_PREFIX,
     REPAIR_FAILURE_THRESHOLD,
+    REPAIR_MIN_OUTAGE_SECONDS,
     STORE_SAVE_DELAY,
+    UNREACHABLE_BACKOFF_MAX_SECONDS,
     clamp_scan_interval,
+)
+from .kettle_discovery import (
+    KettleNetworkInfo,
+    async_resolve_ip_via_arp,
+    async_resolve_kettle,
+    async_validate_kettle,
+    name_suffix,
 )
 
 if TYPE_CHECKING:
@@ -109,13 +133,12 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
         config_entry: ConfigEntry[Any] | None = None,
     ) -> None:
         """Initialize the coordinator."""
+        self._base_scan_interval: int = clamp_scan_interval(update_interval_seconds)
         super().__init__(
             hass,
             _LOGGER,
             name="StaggLink Kettle",
-            update_interval=timedelta(
-                seconds=clamp_scan_interval(update_interval_seconds)
-            ),
+            update_interval=timedelta(seconds=self._base_scan_interval),
         )
         self.config_entry = config_entry
         self.ip = ip
@@ -139,7 +162,40 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
         self._settings_loaded = False
         self._store_dirty = False
         self._consecutive_failures = 0
+        self._first_failure_monotonic: float | None = None
+        self._last_rediscovery_monotonic: float = 0.0
         self._repair_issue_created = False
+
+    def set_base_scan_interval(self, interval_seconds: int) -> None:
+        """Update the configured base polling interval and apply it."""
+        self._base_scan_interval = clamp_scan_interval(interval_seconds)
+        if self._consecutive_failures == 0:
+            self.update_interval = timedelta(seconds=self._base_scan_interval)
+        else:
+            self._update_polling_backoff()
+
+    def _is_in_heating_grace(self, now: float) -> bool:
+        """Return True while within the grace window after active heating dropped offline."""
+        if self._first_failure_monotonic is None:
+            return False
+        if (now - self._first_failure_monotonic) >= HEATING_BACKOFF_GRACE_SECONDS:
+            return False
+        if not isinstance(self.data, dict):
+            return False
+        return str(self.data.get("mode", "")) in ACTIVE_HEATING_MODES
+
+    def _update_polling_backoff(self, now: float | None = None) -> None:
+        """Adjust polling interval gently during prolonged connection failures."""
+        current_now = time.monotonic() if now is None else now
+        if self._is_in_heating_grace(current_now):
+            seconds = self._base_scan_interval
+        elif self._consecutive_failures >= BACKOFF_STEP2_FAILURES:
+            seconds = max(self._base_scan_interval, UNREACHABLE_BACKOFF_MAX_SECONDS)
+        elif self._consecutive_failures >= BACKOFF_STEP1_FAILURES:
+            seconds = max(self._base_scan_interval, BACKOFF_STEP1_SECONDS)
+        else:
+            seconds = self._base_scan_interval
+        self.update_interval = timedelta(seconds=seconds)
 
     def _repair_issue_id(self) -> str | None:
         """Return the repair issue ID for the associated config entry."""
@@ -148,11 +204,12 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
             return None
         return f"{ISSUE_KETTLE_UNREACHABLE_PREFIX}{entry_id}"
 
-    def _record_connection_failure(self) -> None:
-        """Track consecutive connection/timeout failures and raise a repair issue."""
-        self._consecutive_failures += 1
+    def _maybe_create_repair_issue(self, now: float) -> None:
+        """Create a repair issue only after threshold failures AND minimum outage duration."""
         if (
             self._consecutive_failures < REPAIR_FAILURE_THRESHOLD
+            or self._first_failure_monotonic is None
+            or (now - self._first_failure_monotonic) < REPAIR_MIN_OUTAGE_SECONDS
             or self._repair_issue_created
         ):
             return
@@ -183,9 +240,122 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
         )
         self._repair_issue_created = True
 
+    async def _async_try_rediscover_ip(self) -> bool:
+        """Try to rediscover a changed kettle IP via BLE or ARP and update config entry."""
+        entry = self.config_entry
+        if (
+            entry is None
+            or self._consecutive_failures < AUTO_REDISCOVERY_FAILURE_THRESHOLD
+        ):
+            return False
+
+        now = time.monotonic()
+        if (
+            self._last_rediscovery_monotonic > 0.0
+            and (now - self._last_rediscovery_monotonic) < AUTO_REDISCOVERY_COOLDOWN
+        ):
+            return False
+
+        entry_data = getattr(entry, "data", {}) or {}
+        ble_address = entry_data.get(CONF_BLE_ADDRESS)
+        wifi_mac = entry_data.get(CONF_WIFI_MAC)
+        entry_name = getattr(entry, "title", None) or entry_data.get(CONF_NAME)
+        has_ekg_name = name_suffix(str(entry_name)) is not None if entry_name else False
+
+        if not ble_address and not wifi_mac and not has_ekg_name:
+            return False
+
+        self._last_rediscovery_monotonic = now
+        resolved: KettleNetworkInfo | None = None
+
+        try:
+            if ble_address:
+                resolved = await async_resolve_kettle(self.hass, str(ble_address))
+            else:
+                arp_ips = await async_resolve_ip_via_arp(
+                    self.hass,
+                    str(entry_name) if entry_name else None,
+                    str(wifi_mac) if wifi_mac else None,
+                )
+                for candidate_ip in arp_ips:
+                    if candidate_ip == self.ip:
+                        continue
+                    if await async_validate_kettle(self.hass, candidate_ip) is None:
+                        resolved = KettleNetworkInfo(
+                            ip=candidate_ip,
+                            wifi_mac=str(wifi_mac) if wifi_mac else None,
+                            name=str(entry_name) if entry_name else None,
+                            method="arp",
+                        )
+                        break
+        except Exception as err:
+            _LOGGER.debug(
+                "Automatic IP rediscovery failed for %s: %s", self.ip, err
+            )
+            return False
+
+        if resolved is None or not resolved.ip or resolved.ip == self.ip:
+            return False
+
+        new_unique_id = _unique_id_for_update(
+            entry,
+            resolved.ip,
+            resolved.wifi_mac or entry_data.get(CONF_WIFI_MAC),
+        )
+        if _entry_conflicts(
+            self.hass,
+            ip=resolved.ip,
+            wifi_mac=resolved.wifi_mac,
+            ble_address=resolved.ble_address,
+            unique_id=new_unique_id,
+            exclude_entry_id=entry.entry_id,
+        ):
+            _LOGGER.debug(
+                "Skipping automatic IP update to %s due to conflicting config entry",
+                resolved.ip,
+            )
+            return False
+
+        updated_data = _build_updated_entry_data(
+            entry,
+            resolved.ip,
+            wifi_mac=resolved.wifi_mac,
+            ble_address=resolved.ble_address,
+            firmware=resolved.firmware,
+        )
+        self.hass.config_entries.async_update_entry(
+            entry,
+            data=updated_data,
+            unique_id=new_unique_id,
+        )
+        self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        self.async_clear_repair_issue()
+        _LOGGER.info(
+            "Automatically updated kettle IP from %s to %s via %s",
+            self.ip,
+            resolved.ip,
+            resolved.method,
+        )
+        return True
+
+    async def _async_handle_connection_failure(self) -> None:
+        """Record a connection/timeout failure, back off, attempt IP recovery, and raise repair if needed."""
+        now = time.monotonic()
+        if self._first_failure_monotonic is None:
+            self._first_failure_monotonic = now
+        self._consecutive_failures += 1
+        self._update_polling_backoff(now)
+
+        if not self._is_in_heating_grace(now) and await self._async_try_rediscover_ip():
+            return
+
+        self._maybe_create_repair_issue(now)
+
     def async_clear_repair_issue(self) -> None:
-        """Reset failure counter and delete any active unreachable repair issue."""
+        """Reset failure counters, restore polling interval, and delete any active repair issue."""
         self._consecutive_failures = 0
+        self._first_failure_monotonic = None
+        self.update_interval = timedelta(seconds=self._base_scan_interval)
         if not self._repair_issue_created:
             return
         issue_id = self._repair_issue_id()
@@ -360,6 +530,8 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
                 translation_placeholders={"host": self.ip, "error": str(err)},
             ) from err
 
+        if self._consecutive_failures > 0 or self._repair_issue_created:
+            self.async_clear_repair_issue()
         previous = dict(self._cached_settings)
         self._optimistically_update_settings(clean_cmd)
         self._schedule_save_if_dirty(previous)
@@ -485,7 +657,7 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
         try:
             payload = await self.client.async_fetch_poll_payload()
         except StaggTimeoutError as err:
-            self._record_connection_failure()
+            await self._async_handle_connection_failure()
             raise UpdateFailed(
                 str(err),
                 translation_domain=DOMAIN,
@@ -493,7 +665,7 @@ class StaggLinkCoordinator(DataUpdateCoordinator[KettleData]):
                 translation_placeholders={"host": self.ip},
             ) from err
         except StaggConnectionError as err:
-            self._record_connection_failure()
+            await self._async_handle_connection_failure()
             raise UpdateFailed(
                 str(err),
                 translation_domain=DOMAIN,

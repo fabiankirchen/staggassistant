@@ -30,9 +30,11 @@ from custom_components.staggassistant.const import (
     CONF_NAME,
     CONF_WIFI_MAC,
     ESP32_COMMAND_COOLDOWN,
+    ESP32_REQUEST_HEADERS,
     LEGACY_TEMP_REPROBE_INTERVAL,
 )
 from custom_components.staggassistant.coordinator import StaggLinkCoordinator
+from custom_components.staggassistant.kettle_discovery import async_validate_kettle
 from custom_components.staggassistant.number import NUMBER_DESCRIPTIONS, StaggNumber
 from custom_components.staggassistant.select import SELECT_DESCRIPTIONS, StaggSelect
 from custom_components.staggassistant.sensor import SENSOR_DESCRIPTIONS
@@ -228,7 +230,7 @@ class TestPlatformsAndEsp32(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(sw.is_on)
 
     async def test_api_allow_redirects_false_on_all_gets(self) -> None:
-        """All HTTP GET calls pass allow_redirects=False."""
+        """All HTTP GET calls pass allow_redirects=False and Connection: close headers."""
         recorded_calls: list[tuple[str, dict[str, object]]] = []
 
         resp_404 = _make_response(status=404, text="")
@@ -259,10 +261,99 @@ class TestPlatformsAndEsp32(unittest.IsolatedAsyncioTestCase):
         await client.async_fetch_poll_payload()
         await client.async_send_command("ss S_Heat")
 
-        self.assertGreaterEqual(len(recorded_calls), 4)
+        with patch(
+            "custom_components.staggassistant.kettle_discovery.async_get_clientsession",
+            return_value=session,
+        ):
+            self.assertIsNone(await async_validate_kettle(self.hass, "192.0.2.10"))
+
+        self.assertGreaterEqual(len(recorded_calls), 5)
         for url, kwargs in recorded_calls:
             with self.subTest(url=url):
                 self.assertIs(kwargs.get("allow_redirects"), False)
+                self.assertEqual(kwargs.get("headers"), ESP32_REQUEST_HEADERS)
+
+    async def test_read_only_poll_retries_once_on_server_disconnect(self) -> None:
+        """/temp and /cli?cmd=state retry once on ServerDisconnectedError; commands do not."""
+        from custom_components.staggassistant.api import StaggConnectionError
+
+        disconnect_err = aiohttp.ServerDisconnectedError("server closed")
+
+        # 1. /temp fails once with ServerDisconnectedError, succeeds on retry
+        temp_calls = 0
+
+        def temp_side_effect(url: str, **kwargs: object) -> AsyncMock:
+            nonlocal temp_calls
+            cm = AsyncMock()
+            if "/temp" in url:
+                temp_calls += 1
+                if temp_calls == 1:
+                    cm.__aenter__.side_effect = disconnect_err
+                else:
+                    cm.__aenter__.return_value = _make_response(
+                        status=200,
+                        text='{"state":"S_Off","temp":42.0,"temp_set":93.0}',
+                    )
+            else:
+                cm.__aenter__.return_value = _make_response(
+                    status=200, text='<form action="cli">'
+                )
+            return cm
+
+        session = MagicMock()
+        session.get = MagicMock(side_effect=temp_side_effect)
+        client = StaggKettleClient(session, "192.0.2.10", cooldown=0)
+        payload = await client.async_fetch_poll_payload()
+        self.assertEqual(temp_calls, 2)
+        self.assertIsNotNone(payload.temp_data)
+        self.assertEqual(payload.temp_data["temp"], 42.0)
+
+        # 2. /cli?cmd=state fails once with ServerDisconnectedError, succeeds on retry
+        state_calls = 0
+
+        def state_side_effect(url: str, **kwargs: object) -> AsyncMock:
+            nonlocal state_calls
+            cm = AsyncMock()
+            if "cmd=state" in url:
+                state_calls += 1
+                if state_calls == 1:
+                    cm.__aenter__.side_effect = disconnect_err
+                else:
+                    cm.__aenter__.return_value = _make_response(
+                        status=200,
+                        text="mode=S_Off\ntempr=45.0 C\ntemprT=93.0 C\n",
+                    )
+            else:
+                cm.__aenter__.return_value = _make_response(
+                    status=200, text="st: hold = 30\n"
+                )
+            return cm
+
+        session_legacy = MagicMock()
+        session_legacy.get = MagicMock(side_effect=state_side_effect)
+        client_legacy = StaggKettleClient(session_legacy, "192.0.2.10", cooldown=0)
+        client_legacy.firmware_mode = FirmwareMode.LEGACY_CLI
+        client_legacy._last_temp_probe_monotonic = 10**9
+        legacy_payload = await client_legacy.async_fetch_poll_payload()
+        self.assertEqual(state_calls, 2)
+        self.assertIsNotNone(legacy_payload.state_text)
+
+        # 3. Mutating command does NOT retry on ServerDisconnectedError
+        cmd_calls = 0
+
+        def cmd_side_effect(url: str, **kwargs: object) -> AsyncMock:
+            nonlocal cmd_calls
+            cmd_calls += 1
+            cm = AsyncMock()
+            cm.__aenter__.side_effect = disconnect_err
+            return cm
+
+        session_cmd = MagicMock()
+        session_cmd.get = MagicMock(side_effect=cmd_side_effect)
+        client_cmd = StaggKettleClient(session_cmd, "192.0.2.10", cooldown=0)
+        with self.assertRaises(StaggConnectionError):
+            await client_cmd.async_send_command("ss S_Heat")
+        self.assertEqual(cmd_calls, 1)
 
     async def test_read_response_text_caps_streaming_reads(self) -> None:
         """read_response_text caps reads via response.content.read(limit)."""

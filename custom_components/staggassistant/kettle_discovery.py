@@ -37,6 +37,7 @@ from .const import (
     BLE_IDENTITY_UUID,
     BLE_NAME_UUID,
     BLE_STATUS_UUID,
+    ESP32_REQUEST_HEADERS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -495,7 +496,11 @@ async def async_validate_kettle(hass: HomeAssistant, host: str) -> str | None:
         temp_url = build_temp_url(host)
         try:
             async with asyncio.timeout(5):
-                async with session.get(temp_url, allow_redirects=False) as response:
+                async with session.get(
+                    temp_url,
+                    allow_redirects=False,
+                    headers=ESP32_REQUEST_HEADERS,
+                ) as response:
                     if response.status == 200:
                         raw_text = await read_response_text(response, 65536)
                         sanitized = sanitize_temp_json(raw_text)
@@ -516,7 +521,11 @@ async def async_validate_kettle(hass: HomeAssistant, host: str) -> str | None:
         cli_url = build_cli_url(host, "state")
         try:
             async with asyncio.timeout(5):
-                async with session.get(cli_url, allow_redirects=False) as response:
+                async with session.get(
+                    cli_url,
+                    allow_redirects=False,
+                    headers=ESP32_REQUEST_HEADERS,
+                ) as response:
                     if response.status == 200:
                         text = await read_response_text(response, 65536)
                         if "mode=" in text or "tempr=" in text:

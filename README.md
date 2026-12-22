@@ -119,14 +119,14 @@ If Home Assistant detects your kettle via Bluetooth (`EKG-*`), it appears automa
 ### Post-Setup Configuration (`Options`, `Reconfigure` & `Repairs`)
 * **Options (`Configure`):** Adjust `scan_interval` (`5–120` seconds) without reloading or interrupting entities.
 * **Reconfigure (`⋮` → `Reconfigure`):** Update the kettle's IP address manually or rediscover it over Bluetooth while preserving all entity IDs, device identifiers, and history.
-* **Automatic Repair Issues:** If the kettle cannot be reached for 5 consecutive polling cycles, StaggAssistant creates an actionable repair issue under **Settings > System > Repairs** allowing you to enter the new IP directly. The issue clears automatically once the kettle becomes reachable again.
+* **Automatic Repair Issues & IP Self-Healing:** If the kettle becomes unreachable, StaggAssistant backs off polling gently and attempts automatic IP rediscovery via Bluetooth or ARP. Only after prolonged unreachability (5+ failed cycles spanning at least 10 minutes) does it create an actionable repair issue under **Settings > System > Repairs** allowing you to enter the new IP directly. The issue clears automatically once the kettle becomes reachable again.
 
 ---
 
 ## 📊 Data Update & ESP32 Protection
 
 * **Polling Strategy:** Uses a `DataUpdateCoordinator` polling every `15` seconds by default (`5–120`s configurable).
-* **ESP32 Protection:** Every HTTP call is serialized through an `asyncio.Lock` with a 150 ms inter-request cooldown, 6s/10s strict timeouts, `PARALLEL_UPDATES = 1` on write platforms (`0` on read-only sensor platforms), and no `allow_redirects`.
+* **ESP32 Protection:** Every HTTP call uses `Connection: close` to avoid ESP32 keep-alive socket exhaustion, is serialized through an `asyncio.Lock` with a 150 ms inter-request cooldown, uses 8s/10s strict timeouts with a single retry on transient disconnects for read-only polls, sets `PARALLEL_UPDATES = 1` on write platforms (`0` on read-only sensor platforms), disables `allow_redirects`, and gently backs off polling during outages.
 * **Storage Efficiency:** Cached settings are saved to `.storage/staggassistant_<stable_id>` via `Store.async_delay_save(..., 5.0)` **only** when persistent values change (volatile `clock_time` is never written to disk). Removing the integration cleans up all stored files and open repair issues.
 
 ---

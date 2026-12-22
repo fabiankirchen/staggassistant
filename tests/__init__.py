@@ -279,7 +279,15 @@ if "aiohttp" not in sys.modules:
     class MockClientError(Exception):
         pass
 
+    class MockServerDisconnectedError(MockClientError):
+        pass
+
+    class MockClientOSError(MockClientError):
+        pass
+
     aiohttp_mock.ClientError = MockClientError
+    aiohttp_mock.ServerDisconnectedError = MockServerDisconnectedError
+    aiohttp_mock.ClientOSError = MockClientOSError
     sys.modules["aiohttp"] = aiohttp_mock
 
 

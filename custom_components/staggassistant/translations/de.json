@@ -134,7 +134,7 @@
         "step": {
           "confirm": {
             "title": "IP-Adresse für {name} aktualisieren",
-            "description": "StaggAssistant konnte {name} unter {ip_address} über mehrere Abfragezyklen nicht erreichen. Gib die aktuelle IP-Adresse oder den Hostnamen ein, um die Verbindung wiederherzustellen.",
+            "description": "StaggAssistant konnte {name} unter {ip_address} über einen längeren Zeitraum nicht erreichen. Prüfe, ob der Wasserkocher eingeschaltet und mit dem WLAN verbunden ist, oder gib die aktuelle IP-Adresse oder den Hostnamen ein, um die Verbindung wiederherzustellen.",
             "data": {
               "ip_address": "IP-Adresse"
             },

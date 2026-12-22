@@ -134,7 +134,7 @@
         "step": {
           "confirm": {
             "title": "Update kettle IP address for {name}",
-            "description": "StaggAssistant could not reach {name} at {ip_address} for several polling cycles. Enter its current IP address or hostname to restore the connection.",
+            "description": "StaggAssistant could not reach {name} at {ip_address} for an extended period. Check that the kettle is powered on and connected to Wi-Fi, or enter its current IP address or hostname to restore the connection.",
             "data": {
               "ip_address": "IP Address"
             },

@@ -1,6 +1,7 @@
 """Tests for Gold-tier repair issues, translated UpdateFailed, and schema validation."""
 from __future__ import annotations
 
+from datetime import timedelta
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -23,15 +24,26 @@ from custom_components.staggassistant.config_flow import (
     StaggAssistantOptionsFlow,
 )
 from custom_components.staggassistant.const import (
+    AUTO_REDISCOVERY_COOLDOWN,
+    AUTO_REDISCOVERY_FAILURE_THRESHOLD,
+    BACKOFF_STEP1_FAILURES,
+    BACKOFF_STEP1_SECONDS,
+    BACKOFF_STEP2_FAILURES,
+    CONF_BLE_ADDRESS,
     CONF_DEVICE_ID,
     CONF_IP_ADDRESS,
     CONF_NAME,
     CONF_SCAN_INTERVAL,
+    CONF_WIFI_MAC,
     DOMAIN,
+    HEATING_BACKOFF_GRACE_SECONDS,
     ISSUE_KETTLE_UNREACHABLE_PREFIX,
     REPAIR_FAILURE_THRESHOLD,
+    REPAIR_MIN_OUTAGE_SECONDS,
+    UNREACHABLE_BACKOFF_MAX_SECONDS,
 )
 from custom_components.staggassistant.coordinator import StaggLinkCoordinator
+from custom_components.staggassistant.kettle_discovery import KettleNetworkInfo
 from custom_components.staggassistant.repairs import (
     KettleUnreachableRepairFlow,
     async_create_fix_flow,
@@ -63,7 +75,7 @@ class TestRepairIssuesAndTranslatedErrors(unittest.IsolatedAsyncioTestCase):
     async def test_repair_issue_created_after_threshold_and_cleared_on_recovery(
         self,
     ) -> None:
-        """Issue appears after 5 consecutive failures and clears automatically on recovery."""
+        """Issue appears only after threshold failures AND minimum outage duration, then clears."""
         entry = self._entry()
         coord = StaggLinkCoordinator(
             MagicMock(), "192.0.2.10", 15, storage_key="192_0_2_10", config_entry=entry
@@ -73,18 +85,27 @@ class TestRepairIssuesAndTranslatedErrors(unittest.IsolatedAsyncioTestCase):
             side_effect=StaggTimeoutError("timeout", translation_key="timeout")
         )
 
-        # Failures 1..(threshold - 1) must not create an issue yet
-        for _ in range(REPAIR_FAILURE_THRESHOLD - 1):
-            with self.assertRaises(UpdateFailed) as ctx:
-                await coord._async_update_data()
-            self.assertEqual(ctx.exception.translation_domain, DOMAIN)
-            self.assertEqual(ctx.exception.translation_key, "timeout")
-            self.assertEqual(ctx.exception.translation_placeholders, {"host": "192.0.2.10"})
-            self.assertEqual(ir.ISSUES, {})
+        now = 1000.0
+        with patch(
+            "custom_components.staggassistant.coordinator.time.monotonic",
+            side_effect=lambda: now,
+        ):
+            # Failures 1..REPAIR_FAILURE_THRESHOLD within a short outage must NOT create an issue
+            for _ in range(REPAIR_FAILURE_THRESHOLD):
+                with self.assertRaises(UpdateFailed) as ctx:
+                    await coord._async_update_data()
+                self.assertEqual(ctx.exception.translation_domain, DOMAIN)
+                self.assertEqual(ctx.exception.translation_key, "timeout")
+                self.assertEqual(
+                    ctx.exception.translation_placeholders, {"host": "192.0.2.10"}
+                )
+                self.assertEqual(ir.ISSUES, {})
+                now += 15.0
 
-        # Threshold failure creates a fixable warning issue
-        with self.assertRaises(UpdateFailed):
-            await coord._async_update_data()
+            # Once minimum outage duration has elapsed, the next failure creates the repair issue
+            now = 1000.0 + REPAIR_MIN_OUTAGE_SECONDS + 1.0
+            with self.assertRaises(UpdateFailed):
+                await coord._async_update_data()
 
         issue_id = f"{ISSUE_KETTLE_UNREACHABLE_PREFIX}{entry.entry_id}"
         self.assertIn((DOMAIN, issue_id), ir.ISSUES)
@@ -99,7 +120,7 @@ class TestRepairIssuesAndTranslatedErrors(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(issue["data"], {"entry_id": entry.entry_id})
 
-        # Recovery poll deletes the repair issue and resets failure counter
+        # Recovery poll deletes the repair issue, resets counters, and restores base interval
         payload = MagicMock()
         payload.temp_data = {"state": "S_Off", "temp": 25.0, "temp_set": 93.0}
         payload.state_text = None
@@ -110,6 +131,269 @@ class TestRepairIssuesAndTranslatedErrors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["temp"], 25.0)
         self.assertEqual(ir.ISSUES, {})
         self.assertEqual(coord._consecutive_failures, 0)
+        self.assertIsNone(coord._first_failure_monotonic)
+        self.assertEqual(coord.update_interval, timedelta(seconds=15))
+
+    async def test_successful_command_clears_failure_state_and_issue(self) -> None:
+        """A successful async_send_command resets failure counters and clears repair issue."""
+        entry = self._entry()
+        coord = StaggLinkCoordinator(
+            MagicMock(), "192.0.2.10", 15, storage_key="192_0_2_10", config_entry=entry
+        )
+        coord._settings_loaded = True
+        coord.client.async_fetch_poll_payload = AsyncMock(
+            side_effect=StaggTimeoutError("timeout")
+        )
+        now = 1000.0
+        with patch(
+            "custom_components.staggassistant.coordinator.time.monotonic",
+            side_effect=lambda: now,
+        ):
+            for _ in range(REPAIR_FAILURE_THRESHOLD):
+                with self.assertRaises(UpdateFailed):
+                    await coord._async_update_data()
+            now += REPAIR_MIN_OUTAGE_SECONDS + 1.0
+            with self.assertRaises(UpdateFailed):
+                await coord._async_update_data()
+
+        issue_id = f"{ISSUE_KETTLE_UNREACHABLE_PREFIX}{entry.entry_id}"
+        self.assertIn((DOMAIN, issue_id), ir.ISSUES)
+
+        coord.client.async_send_command = AsyncMock(return_value="OK")
+        await coord.async_send_command("ss S_Off")
+
+        self.assertNotIn((DOMAIN, issue_id), ir.ISSUES)
+        self.assertEqual(coord._consecutive_failures, 0)
+        self.assertIsNone(coord._first_failure_monotonic)
+        self.assertEqual(coord.update_interval, timedelta(seconds=15))
+
+    async def test_gentle_polling_backoff_and_recovery(self) -> None:
+        """Polling interval stays base for 1..4 failures, steps to 30s at 5, 60s at 10, restores on recovery."""
+        entry = self._entry()
+        coord = StaggLinkCoordinator(
+            MagicMock(), "192.0.2.10", 15, storage_key="192_0_2_10", config_entry=entry
+        )
+        coord._settings_loaded = True
+        coord.client.async_fetch_poll_payload = AsyncMock(
+            side_effect=StaggTimeoutError("timeout")
+        )
+
+        now = 100.0
+        with patch(
+            "custom_components.staggassistant.coordinator.time.monotonic",
+            side_effect=lambda: now,
+        ):
+            for i in range(1, BACKOFF_STEP2_FAILURES + 1):
+                with self.assertRaises(UpdateFailed):
+                    await coord._async_update_data()
+                if i < BACKOFF_STEP1_FAILURES:
+                    self.assertEqual(coord.update_interval, timedelta(seconds=15))
+                elif i < BACKOFF_STEP2_FAILURES:
+                    self.assertEqual(
+                        coord.update_interval, timedelta(seconds=BACKOFF_STEP1_SECONDS)
+                    )
+                else:
+                    self.assertEqual(
+                        coord.update_interval,
+                        timedelta(seconds=UNREACHABLE_BACKOFF_MAX_SECONDS),
+                    )
+                now += 15.0
+
+        # Updating base interval while failing respects backoff
+        coord.set_base_scan_interval(20)
+        self.assertEqual(coord._base_scan_interval, 20)
+        self.assertEqual(
+            coord.update_interval, timedelta(seconds=UNREACHABLE_BACKOFF_MAX_SECONDS)
+        )
+
+        # Recovery restores the newly configured base interval
+        coord.async_clear_repair_issue()
+        self.assertEqual(coord.update_interval, timedelta(seconds=20))
+
+    async def test_heating_grace_keeps_base_interval_and_defers_rediscovery(
+        self,
+    ) -> None:
+        """Active heating dropouts keep base interval and defer BLE rediscovery until grace expires."""
+        entry = MockConfigEntry(
+            entry_id="entry-heat-1",
+            unique_id="02:00:00:aa:bb:cc",
+            title="EKG-aa-bb-cc",
+            data={
+                CONF_IP_ADDRESS: "192.0.2.10",
+                CONF_NAME: "EKG-aa-bb-cc",
+                CONF_SCAN_INTERVAL: 15,
+                CONF_DEVICE_ID: "02_00_00_aa_bb_cc",
+                CONF_WIFI_MAC: "02:00:00:aa:bb:cc",
+                CONF_BLE_ADDRESS: "02:00:00:00:00:0E",
+            },
+        )
+        hass = MagicMock()
+        hass.config_entries.async_entries.return_value = [entry]
+        coord = StaggLinkCoordinator(
+            hass, "192.0.2.10", 15, storage_key="02_00_00_aa_bb_cc", config_entry=entry
+        )
+        coord._settings_loaded = True
+        coord.data = {"mode": "S_StartupToTempr"}
+        coord.client.async_fetch_poll_payload = AsyncMock(
+            side_effect=StaggTimeoutError("timeout")
+        )
+
+        now = 2000.0
+        with patch(
+            "custom_components.staggassistant.coordinator.time.monotonic",
+            side_effect=lambda: now,
+        ), patch(
+            "custom_components.staggassistant.coordinator.async_resolve_kettle",
+            AsyncMock(return_value=None),
+        ) as mock_resolve:
+            for _ in range(BACKOFF_STEP2_FAILURES):
+                with self.assertRaises(UpdateFailed):
+                    await coord._async_update_data()
+                self.assertEqual(coord.update_interval, timedelta(seconds=15))
+                mock_resolve.assert_not_awaited()
+                now += 15.0
+
+            # Once grace window expires, next failure applies backoff and triggers rediscovery
+            now = 2000.0 + HEATING_BACKOFF_GRACE_SECONDS + 1.0
+            with self.assertRaises(UpdateFailed):
+                await coord._async_update_data()
+            self.assertEqual(
+                coord.update_interval,
+                timedelta(seconds=UNREACHABLE_BACKOFF_MAX_SECONDS),
+            )
+            mock_resolve.assert_awaited_once_with(hass, "02:00:00:00:00:0E")
+
+    async def test_auto_rediscover_ip_via_ble_updates_entry_and_skips_repair(
+        self,
+    ) -> None:
+        """Repeated failures with ble_address trigger BLE rediscovery, update IP, and skip repair issue."""
+        entry = MockConfigEntry(
+            entry_id="entry-ble-1",
+            unique_id="02:00:00:aa:bb:cc",
+            title="EKG-aa-bb-cc",
+            data={
+                CONF_IP_ADDRESS: "192.0.2.10",
+                CONF_NAME: "EKG-aa-bb-cc",
+                CONF_SCAN_INTERVAL: 15,
+                CONF_DEVICE_ID: "02_00_00_aa_bb_cc",
+                CONF_WIFI_MAC: "02:00:00:aa:bb:cc",
+                CONF_BLE_ADDRESS: "02:00:00:00:00:0E",
+            },
+        )
+        hass = MagicMock()
+        hass.config_entries.async_entries.return_value = [entry]
+        coord = StaggLinkCoordinator(
+            hass, "192.0.2.10", 15, storage_key="02_00_00_aa_bb_cc", config_entry=entry
+        )
+        coord._settings_loaded = True
+        coord.client.async_fetch_poll_payload = AsyncMock(
+            side_effect=StaggTimeoutError("timeout")
+        )
+
+        resolved = KettleNetworkInfo(
+            ip="192.0.2.42",
+            wifi_mac="02:00:00:aa:bb:cc",
+            ble_address="02:00:00:00:00:0E",
+            name="EKG-aa-bb-cc",
+            firmware="1.2.26",
+            method="bluetooth",
+        )
+        now = 500.0
+        with patch(
+            "custom_components.staggassistant.coordinator.time.monotonic",
+            side_effect=lambda: now,
+        ), patch(
+            "custom_components.staggassistant.coordinator.async_resolve_kettle",
+            AsyncMock(return_value=resolved),
+        ) as mock_resolve:
+            for _ in range(AUTO_REDISCOVERY_FAILURE_THRESHOLD - 1):
+                with self.assertRaises(UpdateFailed):
+                    await coord._async_update_data()
+                mock_resolve.assert_not_awaited()
+
+            # Triggering threshold resolves new IP and schedules reload without creating repair issue
+            with self.assertRaises(UpdateFailed):
+                await coord._async_update_data()
+
+        mock_resolve.assert_awaited_once_with(hass, "02:00:00:00:00:0E")
+        hass.config_entries.async_update_entry.assert_called_once()
+        updated_data = hass.config_entries.async_update_entry.call_args.kwargs["data"]
+        self.assertEqual(updated_data[CONF_IP_ADDRESS], "192.0.2.42")
+        self.assertEqual(updated_data[CONF_DEVICE_ID], "02_00_00_aa_bb_cc")
+        hass.config_entries.async_schedule_reload.assert_called_once_with("entry-ble-1")
+        self.assertEqual(ir.ISSUES, {})
+        self.assertEqual(coord._consecutive_failures, 0)
+
+    async def test_auto_rediscover_ip_via_arp_respects_cooldown_and_conflicts(
+        self,
+    ) -> None:
+        """ARP fallback resolves changed IP, respects cooldown, and skips conflicting entries."""
+        entry = MockConfigEntry(
+            entry_id="entry-arp-1",
+            unique_id="02:00:00:aa:bb:cc",
+            title="EKG-aa-bb-cc",
+            data={
+                CONF_IP_ADDRESS: "192.0.2.10",
+                CONF_NAME: "EKG-aa-bb-cc",
+                CONF_SCAN_INTERVAL: 15,
+                CONF_DEVICE_ID: "02_00_00_aa_bb_cc",
+                CONF_WIFI_MAC: "02:00:00:aa:bb:cc",
+            },
+        )
+        conflict_entry = MockConfigEntry(
+            entry_id="entry-conflict",
+            unique_id="192.0.2.99",
+            data={CONF_IP_ADDRESS: "192.0.2.99"},
+        )
+        hass = MagicMock()
+        hass.config_entries.async_entries.return_value = [entry, conflict_entry]
+        coord = StaggLinkCoordinator(
+            hass, "192.0.2.10", 15, storage_key="02_00_00_aa_bb_cc", config_entry=entry
+        )
+        coord._settings_loaded = True
+        coord.client.async_fetch_poll_payload = AsyncMock(
+            side_effect=StaggTimeoutError("timeout")
+        )
+
+        now = 1000.0
+        with patch(
+            "custom_components.staggassistant.coordinator.time.monotonic",
+            side_effect=lambda: now,
+        ), patch(
+            "custom_components.staggassistant.coordinator.async_resolve_ip_via_arp",
+            AsyncMock(return_value=["192.0.2.99"]),
+        ) as mock_arp, patch(
+            "custom_components.staggassistant.coordinator.async_validate_kettle",
+            AsyncMock(return_value=None),
+        ):
+            for _ in range(AUTO_REDISCOVERY_FAILURE_THRESHOLD):
+                with self.assertRaises(UpdateFailed):
+                    await coord._async_update_data()
+            mock_arp.assert_awaited_once()
+            hass.config_entries.async_update_entry.assert_not_called()
+
+            # Within cooldown: ARP must NOT run again
+            now += 30.0
+            with self.assertRaises(UpdateFailed):
+                await coord._async_update_data()
+            mock_arp.assert_awaited_once()
+
+            # After cooldown with non-conflicting IP: entry updates and reloads
+            now += AUTO_REDISCOVERY_COOLDOWN + 1.0
+            mock_arp.return_value = ["192.0.2.77"]
+            with self.assertRaises(UpdateFailed):
+                await coord._async_update_data()
+            self.assertEqual(mock_arp.await_count, 2)
+            hass.config_entries.async_update_entry.assert_called_once()
+            self.assertEqual(
+                hass.config_entries.async_update_entry.call_args.kwargs["data"][
+                    CONF_IP_ADDRESS
+                ],
+                "192.0.2.77",
+            )
+            hass.config_entries.async_schedule_reload.assert_called_once_with(
+                "entry-arp-1"
+            )
 
     async def test_translated_update_failed_for_connection_and_invalid_response(
         self,
@@ -154,7 +438,15 @@ class TestRepairIssuesAndTranslatedErrors(unittest.IsolatedAsyncioTestCase):
         coord.client.async_fetch_poll_payload = AsyncMock(
             side_effect=StaggTimeoutError("timeout")
         )
-        for _ in range(REPAIR_FAILURE_THRESHOLD):
+        now = 1000.0
+        with patch(
+            "custom_components.staggassistant.coordinator.time.monotonic",
+            side_effect=lambda: now,
+        ):
+            for _ in range(REPAIR_FAILURE_THRESHOLD):
+                with self.assertRaises(UpdateFailed):
+                    await coord._async_update_data()
+            now += REPAIR_MIN_OUTAGE_SECONDS + 1.0
             with self.assertRaises(UpdateFailed):
                 await coord._async_update_data()
 
