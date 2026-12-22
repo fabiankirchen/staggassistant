@@ -368,7 +368,7 @@ class StaggKettleClient:
     async def _async_get_read_response(
         self,
         url: str,
-        timeout: float,
+        request_timeout: float,
         *,
         raise_for_status: bool = False,
         context: str = "request",
@@ -385,7 +385,7 @@ class StaggKettleClient:
 
             try:
                 try:
-                    async with asyncio.timeout(timeout):
+                    async with asyncio.timeout(request_timeout):
                         async with self.session.get(
                             url,
                             allow_redirects=False,
